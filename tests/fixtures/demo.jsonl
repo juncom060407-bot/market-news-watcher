@@ -1,0 +1,1 @@
+{"event_id":"url:b5dd7b3544e71e3fdaa4de500991cebd8b9066043a883d7bd4152876d59e1514","source":"Example","title":"NVDA reports earnings","link":"https://example.com/report?utm_source=feed","id":"report-1","published":"Fri, 02 Jan 2026 15:00:00 GMT","summary":"Revenue & outlook","matches":[{"name":"Company news","priority":"high","reasons":["ticker:NVDA","keyword:earnings"]}]}

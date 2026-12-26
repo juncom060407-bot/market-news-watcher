@@ -4,44 +4,28 @@ A deterministic, safe-Rust (`#![forbid(unsafe_code)]`) CLI that polls public RSS
 
 ```mermaid
 flowchart LR
-    F[Concurrent Fetch<br/>Semaphore + ETag/304<br/>8 MiB streaming cap] --> P[Parse XML<br/>roxmltree 200k node cap]
+    F[Concurrent Fetch<br/>Sliding window + ETag/304<br/>8 MiB streaming cap] --> P[Parse XML<br/>roxmltree 200k node cap]
     P --> D[Normalize & Dedup<br/>URL + Title + ID fallback]
     D --> R[Rule Filter<br/>Tickers / Keywords / Exclusions]
     R --> N[Notify<br/>stdout JSONL + signed Webhook<br/>Retry-After / no redirects]
     N -->|commit only after delivery| S[(Atomic State 0o600<br/>fsync + rename)]
 ```
 
-## Quick start
+## Three-minute offline demo
 
-Use stable Rust with Cargo. Run these commands from the project root.
+Use Rust 1.89 or newer for `File::try_lock`. From the project root, run the bundled [demo configuration](config.demo.toml) with the locked dependencies cached locally.
 
 ```sh
-cargo run -- --config config.example.toml --dry-run
-cargo run -- --config config.example.toml --validate-config
+cargo run --locked -- --config config.demo.toml --dry-run --once
 ```
 
-The first command contacts the public feeds and prints any new matches. It may produce no events. Validation checks the TOML and rule references offline, without opening the state file, reading a secret, or fetching feeds.
-
-For a reproducible offline example, save this as `config.toml` and run `cargo run -- --config config.toml --dry-run --once`.
-
-```toml
-[[feeds]]
-name = "Example"
-url = "tests/fixtures/rss.xml"
-
-[[rules]]
-name = "Company news"
-priority = "high"
-tickers = ["NVDA"]
-include_keywords = ["earnings"]
-exclude_keywords = ["sponsored"]
-```
-
-The fixture produces one JSON line with a fresh state file. The other two items have no positive match or contain an exclusion.
+The local RSS fixture has three stories. One matches the company rule, one has no matching terms and one is excluded as sponsored. The demo uses a separate state path, `state/demo.json`. With no previous writes there, every dry run prints [one JSONL line](tests/fixtures/demo.jsonl) and leaves the filesystem state unchanged.
 
 ```json
-{"source":"Example","title":"NVDA reports earnings","link":"https://example.com/report?utm_source=feed","id":"report-1","published":"Fri, 02 Jan 2026 15:00:00 GMT","summary":"Revenue & outlook","matches":[{"name":"Company news","priority":"high","reasons":["ticker:NVDA","keyword:earnings"]}]}
+{"event_id":"url:b5dd7b3544e71e3fdaa4de500991cebd8b9066043a883d7bd4152876d59e1514","source":"Example","title":"NVDA reports earnings","link":"https://example.com/report?utm_source=feed","id":"report-1","published":"Fri, 02 Jan 2026 15:00:00 GMT","summary":"Revenue & outlook","matches":[{"name":"Company news","priority":"high","reasons":["ticker:NVDA","keyword:earnings"]}]}
 ```
+
+To check the public-feed configuration offline, run `cargo run --locked -- --config config.example.toml --validate-config`. Validation checks the TOML and rule references without opening state, reading a secret or fetching feeds. Copy the example to `config.toml` and edit it for the following commands.
 
 ## Running the watcher
 
@@ -85,21 +69,25 @@ Give each `[[rules]]` entry a unique `name`. Configure at least one rule unless 
 
 ### Delivery and security
 
-Keep secrets out of TOML and version control. To sign requests, supply `NEWS_WEBHOOK_SECRET` through the process environment and configure:
+Use trusted, canonical feed URLs. Feed redirects are disabled by default for SSRF protection. This prevents a feed from redirecting requests to an internal service. Configured URLs are still contacted directly. Only `200 OK` supplies a feed body. A `304 Not Modified` is valid only after sending `If-None-Match` or `If-Modified-Since`. Other responses, including `206 Partial Content`, fail the fetch.
+
+Keep secrets out of TOML and version control. To sign requests, supply `NEWS_WEBHOOK_SECRET` through the process environment and configure its name alongside the destination.
 
 ```toml
 webhook_url = "https://example.com/webhook"
 secret_env = "NEWS_WEBHOOK_SECRET"
 ```
 
-- **Replay-resistant HMAC-SHA256**: each signed request includes `X-Watcher-Timestamp` (Unix seconds) and `X-Signature-256: sha256=<hex>`, computed over `"{timestamp}.{raw_json_body}"` (without the JSONL newline). Receivers should verify the signature against the raw bytes and reject stale timestamps.
-- **No redirects**: webhook HTTP redirects are disabled (`Policy::none()`) so a compromised or misconfigured endpoint cannot bounce signed payloads or secrets elsewhere.
-- **Retries & `Retry-After`**: network errors, HTTP `429`, and `5xx` responses retry up to `max_attempts`. Integer-second `Retry-After` headers are respected (capped at 60 s); otherwise exponential backoff starts at 100 ms. Other non-2xx responses fail immediately.
-- **Delivery-before-commit**: a failed webhook delivery does **not** record the item in `seen` and clears that feed's `ETag`/`Last-Modified` validators so the next poll cannot hide the missed alert behind a `304 Not Modified`.
+- **At-least-once delivery** means receivers can see duplicates. A lost acknowledgement or a failed state save can cause redelivery. Every JSON event has an `event_id`, also sent as `X-Watcher-Event-Id`. Retries and restarts reuse the same ID for the same primary deduplication key (normalized URL, then title, ID or summary). Items without a key use a hash of the raw title and link. IDs do not change when the local TTL expires.
+- **Verify before processing.** Check `X-Watcher-Timestamp` (Unix seconds) for freshness. Compute HMAC-SHA256 over the timestamp bytes, a literal dot and the raw JSON body without the JSONL newline. Strip the `sha256=` prefix from `X-Signature-256`, decode the hex tag and call `mac.verify_slice(&tag)` for constant-time verification. Require the ID header to match the signed body's `event_id`.
+- **Deduplicate by `event_id`.** Store the ID atomically with the receiver's side effects and acknowledge already processed IDs with a 2xx response. Choose a retention period that covers possible redeliveries.
+- **Webhook redirects are disabled.** Network errors, HTTP `429` and `5xx` responses retry up to `max_attempts`. Integer-second `Retry-After` headers take precedence (60 s cap). Otherwise exponential backoff starts at 100 ms. Other non-2xx responses fail immediately.
+- **Failed deliveries** leave the item uncommitted and clear the feed's validators. A later poll can retry while the item remains available in the feed.
 
 ### State and determinism
 
-- **Deterministic ordering**: fetches run concurrently under a semaphore, but results are awaited and processed in configuration order and then document order.
+- **Single writer.** Before reading state, the watcher takes an exclusive OS lock on `<state_file>.lock` (for example, `seen.json.lock`) for its lifetime. A second writer fails immediately. The lock file can remain after exit. Dry runs skip locking.
+- **Deterministic ordering.** A sliding window bounds running and buffered feed tasks together at `max_concurrency`. Results are consumed in configuration order, then document order.
 - **Streaming size & XML caps**: HTTP feeds enforce an 8 MiB ceiling while streaming chunks (protecting against chunked responses without `Content-Length`), and `roxmltree` caps XML parsing at 200,000 nodes with entity expansion disabled.
 - **Deduplication**: a previously seen normalized HTTP(S) URL **or** normalized title suppresses a story. URL normalization strips fragments and tracking parameters (`utm_*`, `fbclid`, `gclid`, plus `extra_tracking_params`), trims trailing slashes, and sorts remaining query pairs. When neither URL nor alphanumeric title yields a key, dedup falls back to `id:<sha256>` (or `summary:<sha256>`).
 - **Atomic private state**: state is written via `BufWriter` to a temporary file in the same directory with POSIX mode `0o600`, `fsync`ed, atomically renamed, and followed by a directory `fsync`. Corrupt state files fail startup instead of being silently reset.
@@ -111,7 +99,13 @@ secret_env = "NEWS_WEBHOOK_SECRET"
 | Chunked HTTP feed > 8 MiB (no `Content-Length`) | Aborted mid-stream without OOM; non-zero exit | `chunked_feed_exceeding_8_mib_is_rejected_without_oom` |
 | Webhook `429` / permanent delivery failure | Respects integer `Retry-After` (60 s cap); ETag & `seen` stay uncommitted so next poll retries | `webhook_429_respects_retry_after_and_permanent_failure_preserves_etag` |
 | Partial vs total feed failure | Partial warns to stderr & exits `0` (exits `1` with `--strict`); total failure exits `1` | `partial_feed_failure_warns_by_default_and_fails_with_strict` |
-| Signed webhook replay / tampering | `X-Watcher-Timestamp` + `HMAC-SHA256("{ts}.{body}")` verified; redirects disabled | `signed_webhook_retries_and_reuses_http_validators` |
+| Signed webhook retry | Timestamp and HMAC cover each POST, and restart reuses validators | `signed_delivery_retries_and_conditional_restart` |
+| Positive `Retry-After` | Retry waits five virtual seconds for a five-second header | `notifier::tests::positive_retry_after_delays_the_next_post` |
+| Lost response or failed save | Redelivery keeps the same ID | `lost_response_retries_with_the_same_event_id`, `failed_state_save_redelivers_the_same_event_id_after_restart` |
+| Termination during startup | First poll saves state before exiting | `sigterm_during_first_poll_exits_after_saving_state` |
+| Concurrent writers | Only one writer holds the lock | `state_lock_excludes_writers_but_allows_dry_runs` |
+| Redirect, unsolicited 304 or partial body | Fetch fails without following redirects | `feeds_reject_redirects_unsolicited_304_and_partial_content` |
+| Slow first feed | Window stays bounded and preserves order | `fetches_are_bounded_and_config_order_breaks_ties` |
 | Feed item with symbol-only title & no link | Falls back to `id:<sha256>` so item is still deduplicated | `dedup::tests::falls_back_to_id_when_url_and_title_keys_are_absent` |
 | Corrupt or partial state file | Startup fails closed; file is not overwritten | `state::tests::corrupt_or_partial_state_is_rejected` |
 

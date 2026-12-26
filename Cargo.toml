@@ -2,7 +2,7 @@
 name = "market-news-watcher"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "A deterministic RSS and Atom watcher for market news alerts"
 license = "MIT"
 
@@ -21,4 +21,4 @@ toml = "0.8"
 url = "2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util", "net"] }
+tokio = { version = "1", features = ["io-util", "net", "test-util"] }

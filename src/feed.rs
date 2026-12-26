@@ -10,8 +10,7 @@ use reqwest::{
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Arc};
-use tokio::sync::Semaphore;
+use std::path::Path;
 use url::Url;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -125,13 +124,7 @@ async fn read_file(path: &Path) -> Result<Vec<u8>> {
     Ok(tokio::fs::read(path).await?)
 }
 
-pub async fn fetch(
-    client: &Client,
-    feed: &Feed,
-    previous: Validators,
-    limit: Arc<Semaphore>,
-) -> Result<Response> {
-    let _permit = limit.acquire().await?;
+pub async fn fetch(client: &Client, feed: &Feed, previous: Validators) -> Result<Response> {
     let (bytes, validators, base) = if let Some(path) = local_path(&feed.url)? {
         (read_file(&path).await?, Validators::default(), None)
     } else {
@@ -155,12 +148,16 @@ pub async fn fetch(
             last_modified: get(LAST_MODIFIED),
         };
         if response.status() == StatusCode::NOT_MODIFIED {
+            ensure!(
+                previous.etag.is_some() || previous.last_modified.is_some(),
+                "feed returned unsolicited 304 Not Modified"
+            );
             validators.etag = validators.etag.or(previous.etag);
             validators.last_modified = validators.last_modified.or(previous.last_modified);
             return Ok(Response::Unchanged(validators));
         }
         ensure!(
-            response.status().is_success(),
+            response.status() == StatusCode::OK,
             "feed returned {}",
             response.status()
         );

@@ -13,6 +13,7 @@ use tempfile::tempdir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    time::{sleep, timeout, Duration},
 };
 
 const RSS: &str = include_str!("fixtures/rss.xml");
@@ -87,6 +88,34 @@ fn local_files_preserve_order_and_dedup_after_restart() {
 }
 
 #[test]
+fn state_lock_excludes_writers_but_allows_dry_runs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("feed.xml"), RSS).unwrap();
+    fs::write(
+        root.join("test.toml"),
+        "state_file = 'seen.json'
+        emit_unmatched = true
+        [[feeds]]
+        name = 'local'
+        url = 'feed.xml'",
+    )
+    .unwrap();
+    let lock = fs::File::create(root.join("seen.json.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let rejected = cli(root).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("locked by another process"));
+    assert_eq!(
+        success(cli(root).arg("--dry-run").output().unwrap()).len(),
+        3
+    );
+    assert!(!root.join("seen.json").exists());
+    drop(lock);
+    assert_eq!(success(cli(root).output().unwrap()).len(), 3);
+}
+
+#[test]
 fn invalid_config_and_corrupt_state_fail_closed() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -147,6 +176,18 @@ struct Request {
     line: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+impl Request {
+    fn event_id(&self) -> &str {
+        let id = &self.headers["x-watcher-event-id"];
+        assert!(!id.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&self.body).unwrap()["event_id"],
+            *id
+        );
+        id
+    }
 }
 
 async fn read_request(stream: &mut TcpStream) -> Request {
@@ -262,6 +303,7 @@ async fn signed_delivery_retries_and_conditional_restart() {
     assert_eq!(requests[0].headers["user-agent"], "watcher-test");
     for request in &requests[1..4] {
         assert!(request.line.starts_with("POST /hook "));
+        assert_eq!(request.event_id(), events[0]["event_id"]);
         assert_eq!(request.headers["content-type"], "application/json");
         let ts = request
             .headers
@@ -308,6 +350,74 @@ async fn dry_run_uses_no_secret_sends_nothing_and_writes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_response_retries_with_the_same_event_id() {
+    let dir = tempdir().unwrap();
+    let history = mock(dir.path(), &["disconnect", "204 No Content"]).await;
+    let events = success(signed_poll(dir.path()));
+    let requests = history.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].event_id(), requests[2].event_id());
+    assert_eq!(requests[2].event_id(), events[0]["event_id"]);
+}
+
+#[tokio::test]
+async fn failed_state_save_redelivers_the_same_event_id_after_restart() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    fs::write(
+        root.join("test.toml"),
+        format!(
+            "webhook_url = 'http://{addr}/hook'
+            [[feeds]]
+            name = 'local'
+            url = 'feed.xml'
+            [[rules]]
+            name = 'news'
+            tickers = ['NVDA']"
+        ),
+    )
+    .unwrap();
+    let path = root.join("state/seen.json");
+    let mut ids = Vec::new();
+    for first in [true, false] {
+        let xml = if first {
+            RSS.to_owned()
+        } else {
+            RSS.replace("utm_source=feed", "utm_source=other")
+        };
+        fs::write(root.join("feed.xml"), xml).unwrap();
+        let mut command = cli(root);
+        let run = tokio::task::spawn_blocking(move || command.output().unwrap());
+        let (mut stream, _) = timeout(Duration::from_secs(5), server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = read_request(&mut stream).await;
+        ids.push(request.event_id().to_owned());
+        if first {
+            // Block the atomic rename after loading state, before acknowledging delivery.
+            fs::create_dir(&path).unwrap();
+        }
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let output = run.await.unwrap();
+        if first {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("cannot save state"));
+            fs::remove_dir(&path).unwrap();
+        } else {
+            assert_eq!(success(output)[0]["event_id"], ids[0]);
+        }
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert!(!State::load(&path).unwrap().seen.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exhausted_retries_leave_item_and_validators_uncommitted() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -332,10 +442,11 @@ async fn missing_secret_fails_before_fetch_and_bad_request_is_not_retried() {
     assert_eq!(history.lock().unwrap().len(), 2);
 }
 
-async fn accept_feed(server: &TcpListener) -> TcpStream {
+async fn accept_feed(server: &TcpListener) -> (String, TcpStream) {
     let (mut stream, _) = server.accept().await.unwrap();
-    assert!(read_request(&mut stream).await.line.starts_with("GET /"));
-    stream
+    let request = read_request(&mut stream).await;
+    assert!(request.line.starts_with("GET /"));
+    (request.line, stream)
 }
 
 async fn respond_with_rss(mut stream: TcpStream) {
@@ -346,14 +457,102 @@ async fn respond_with_rss(mut stream: TcpStream) {
     stream.write_all(response.as_bytes()).await.unwrap();
 }
 
+async fn single_http_feed(root: &Path) -> TcpListener {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    fs::write(
+        root.join("test.toml"),
+        format!(
+            "emit_unmatched = true
+            timeout_secs = 5
+            [[feeds]]
+            name = 'wire'
+            url = 'http://{addr}/rss'"
+        ),
+    )
+    .unwrap();
+    server
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_during_first_poll_exits_after_saving_state() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let server = single_http_feed(root).await;
+    let mut child = cli(root)
+        .args(["--interval-secs", "60"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let result = timeout(Duration::from_secs(5), async {
+        let (_, stream) = accept_feed(&server).await;
+        assert!(State::lock(&root.join("state/seen.json")).is_err());
+        assert!(Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .unwrap()
+            .success());
+        sleep(Duration::from_millis(50)).await;
+        assert!(child.try_wait().unwrap().is_none());
+        respond_with_rss(stream).await;
+        while child.try_wait().unwrap().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().unwrap();
+    result.unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let events = success(output);
+    assert_eq!(events.len(), 3);
+    let saved = State::load(&root.join("state/seen.json")).unwrap();
+    assert!(saved
+        .seen
+        .contains_key(events[0]["event_id"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn feeds_reject_redirects_unsolicited_304_and_partial_content() {
+    for status in ["302 Found", "304 Not Modified", "206 Partial Content"] {
+        let dir = tempdir().unwrap();
+        let server = single_http_feed(dir.path()).await;
+        let mut command = cli(dir.path());
+        let run = tokio::task::spawn_blocking(move || command.output().unwrap());
+        let (_, mut stream) = timeout(Duration::from_secs(5), accept_feed(&server))
+            .await
+            .unwrap();
+        let body = if status.starts_with("206") { RSS } else { "" };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nLocation: /target\r\nETag: \"unexpected\"\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let output = tokio::select! {
+            result = run => result.unwrap(),
+            _ = server.accept() => panic!("redirect target contacted"),
+        };
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(status));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            State::load(&dir.path().join("state/seen.json")).unwrap(),
+            State::default()
+        );
+    }
+}
+
 #[tokio::test]
 async fn fetches_are_bounded_and_config_order_breaks_ties() {
-    use tokio::time::{timeout, Duration};
     let dir = tempdir().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
     let mut config = String::from("max_concurrency = 2\ntimeout_secs = 5\nemit_unmatched = true\n");
-    for index in 1..=3 {
+    for index in 1..=4 {
         config.push_str(&format!(
             "\n[[feeds]]\nname = 'wire{index}'\nurl = 'http://{addr}/{index}'\n"
         ));
@@ -362,14 +561,23 @@ async fn fetches_are_bounded_and_config_order_breaks_ties() {
     let mut command = cli(dir.path());
     let run = tokio::task::spawn_blocking(move || command.arg("--dry-run").output().unwrap());
     timeout(Duration::from_secs(4), async {
-        let first = accept_feed(&server).await;
-        let second = accept_feed(&server).await;
+        let mut pair = [accept_feed(&server).await, accept_feed(&server).await];
+        pair.sort_by(|a, b| a.0.cmp(&b.0));
+        let [(one, first), (two, second)] = pair;
+        assert!(one.starts_with("GET /1 "));
+        assert!(two.starts_with("GET /2 "));
         assert!(timeout(Duration::from_millis(100), server.accept())
             .await
             .is_err());
         respond_with_rss(second).await;
-        respond_with_rss(accept_feed(&server).await).await;
+        // A completed but unconsumed response still occupies a window slot.
+        assert!(timeout(Duration::from_millis(100), server.accept())
+            .await
+            .is_err());
         respond_with_rss(first).await;
+        for _ in 0..2 {
+            respond_with_rss(accept_feed(&server).await.1).await;
+        }
     })
     .await
     .unwrap();
@@ -381,7 +589,6 @@ async fn fetches_are_bounded_and_config_order_breaks_ties() {
 #[tokio::test]
 async fn periodic_dry_run_reuses_in_memory_validators() {
     use std::process::Stdio;
-    use tokio::time::{sleep, timeout, Duration};
     let dir = tempdir().unwrap();
     let history = mock(dir.path(), &[]).await;
     let mut child = cli(dir.path())

@@ -19,6 +19,7 @@ const MAX_RETRY_AFTER_SECS: u64 = 60;
 
 #[derive(Serialize)]
 pub struct Event<'a> {
+    pub event_id: String,
     pub source: &'a str,
     #[serde(flatten)]
     pub item: &'a Item,
@@ -34,6 +35,13 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
 }
 
+fn retry_sleep(attempt: u32, headers: Option<&HeaderMap>) -> tokio::time::Sleep {
+    let delay = headers
+        .and_then(parse_retry_after)
+        .unwrap_or_else(|| Duration::from_millis(100 << (attempt - 1)));
+    tokio::time::sleep(delay)
+}
+
 struct Webhook {
     client: Client,
     url: String,
@@ -42,12 +50,13 @@ struct Webhook {
 }
 
 impl Webhook {
-    async fn send(&self, body: &[u8]) -> Result<()> {
+    async fn send(&self, event_id: &str, body: &[u8]) -> Result<()> {
         for attempt in 1..=self.max_attempts {
             let mut request = self
                 .client
                 .post(&self.url)
                 .header(CONTENT_TYPE, "application/json")
+                .header("X-Watcher-Event-Id", event_id)
                 .body(body.to_vec());
             if let Some(base_mac) = &self.signer {
                 let ts = SystemTime::now()
@@ -64,8 +73,7 @@ impl Webhook {
                     .header("X-Watcher-Timestamp", ts)
                     .header("X-Signature-256", signature);
             }
-            let mut retry_delay = Duration::from_millis(100 << (attempt - 1));
-            match request.send().await {
+            let wait = match request.send().await {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
@@ -76,16 +84,14 @@ impl Webhook {
                     {
                         bail!("webhook returned {status} on attempt {attempt}");
                     }
-                    if let Some(delay) = parse_retry_after(response.headers()) {
-                        retry_delay = delay;
-                    }
+                    retry_sleep(attempt, Some(response.headers()))
                 }
                 Err(error) if attempt == self.max_attempts || error.is_builder() => {
                     return Err(error.without_url()).context("webhook request failed");
                 }
-                Err(_) => {}
-            }
-            tokio::time::sleep(retry_delay).await;
+                Err(_) => retry_sleep(attempt, None),
+            };
+            wait.await;
         }
         bail!("no webhook attempts configured")
     }
@@ -122,7 +128,7 @@ impl Notifier {
     pub async fn emit(&self, event: &Event<'_>) -> Result<()> {
         let body = serde_json::to_string(event)?;
         if let Some(webhook) = &self.0 {
-            webhook.send(body.as_bytes()).await?;
+            webhook.send(&event.event_id, body.as_bytes()).await?;
         }
         writeln!(io::stdout().lock(), "{body}")?;
         Ok(())
@@ -133,6 +139,20 @@ impl Notifier {
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[tokio::test]
+    async fn positive_retry_after_delays_the_next_post() {
+        tokio::time::pause();
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        let start = tokio::time::Instant::now();
+        let wait = retry_sleep(1, Some(&headers));
+        let expected = Duration::from_secs(5);
+        assert_eq!(wait.deadline(), start + expected);
+        wait.await;
+        // Tokio rounds wakeups up to the next millisecond.
+        assert!((expected..=expected + Duration::from_millis(1)).contains(&start.elapsed()));
+    }
 
     #[test]
     fn parses_and_caps_integer_retry_after() {

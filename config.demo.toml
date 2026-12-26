@@ -1,0 +1,12 @@
+state_file = "state/demo.json"
+
+[[feeds]]
+name = "Example"
+url = "tests/fixtures/rss.xml"
+
+[[rules]]
+name = "Company news"
+priority = "high"
+tickers = ["NVDA"]
+include_keywords = ["earnings"]
+exclude_keywords = ["sponsored"]

@@ -3,7 +3,7 @@ use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{BufReader, BufWriter, ErrorKind, Write},
     path::Path,
 };
@@ -24,6 +24,28 @@ pub struct State {
 }
 
 impl State {
+    /// Keep the lock on a separate file because saving replaces the state inode.
+    pub fn lock(path: &Path) -> Result<File> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).context("cannot create state directory")?;
+        }
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let file = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .context("cannot open state lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                anyhow::bail!("state file is locked by another process")
+            }
+            Err(TryLockError::Error(error)) => Err(error).context("cannot lock state file"),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let file = match File::open(path) {
             Ok(file) => file,

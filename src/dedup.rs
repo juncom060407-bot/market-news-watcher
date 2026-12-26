@@ -74,6 +74,18 @@ impl Keys {
         self.0.iter().any(|key| state.seen.contains_key(key))
     }
 
+    pub fn event_id(&self, item: &Item) -> String {
+        // Prefer the normalized URL, then title, then the existing fallback keys.
+        self.0.first().cloned().unwrap_or_else(|| {
+            // Symbol-only items without a dedup key still need a stable delivery ID.
+            let link = item.link.as_deref().unwrap_or_default();
+            format!(
+                "raw:{:x}",
+                Sha256::digest(format!("{}\0{link}", item.title))
+            )
+        })
+    }
+
     pub fn record(self, state: &mut State, now: u64) {
         for key in self.0 {
             state.seen.entry(key).or_insert(now);
@@ -128,6 +140,24 @@ mod tests {
         assert!(keys("news", "other").seen(&state));
         assert!(keys("Updated", "report/?utm_source=sample").seen(&state));
         assert!(!keys("Updated", "other").seen(&state));
+    }
+
+    #[test]
+    fn event_ids_follow_the_primary_dedup_key() {
+        let id = |title: &str, link: Option<&str>| {
+            let item = Item {
+                title: title.into(),
+                link: link.map(str::to_owned),
+                ..Default::default()
+            };
+            Keys::for_item(&item, &[]).event_id(&item)
+        };
+        assert_eq!(
+            id("News", Some("https://example.com/report?utm_source=feed")),
+            id("Updated", Some("https://example.com/report"))
+        );
+        assert_eq!(id("News!", None), id("news", None));
+        assert_ne!(id("...", None), id("!!!", None));
     }
 
     #[test]
