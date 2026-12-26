@@ -1,0 +1,34 @@
+state_file = "./state/seen.json"
+ttl_secs = 604800
+timeout_secs = 15
+max_concurrency = 4
+user_agent = "market-news-watcher/0.1.0"
+extra_tracking_params = ["campaign"]
+emit_unmatched = false
+
+# Uncomment both settings to enable a signed webhook.
+# webhook_url = "https://example.com/webhook"
+# secret_env = "NEWS_WEBHOOK_SECRET"
+max_attempts = 3
+
+[[feeds]]
+name = "SEC"
+url = "https://www.sec.gov/news/pressreleases.rss"
+
+[[feeds]]
+name = "Federal Reserve"
+url = "https://www.federalreserve.gov/feeds/press_all.xml"
+
+[[rules]]
+name = "Monetary policy"
+priority = "high"
+sources = ["Federal Reserve"]
+include_keywords = ["interest rate", "monetary policy"]
+exclude_keywords = ["minutes"]
+
+[[rules]]
+name = "Company news"
+priority = "normal"
+tickers = ["NVDA"]
+include_keywords = ["earnings"]
+exclude_keywords = ["sponsored"]

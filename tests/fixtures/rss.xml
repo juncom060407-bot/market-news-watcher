@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Example market news</title>
+    <link>https://example.com/</link>
+    <description>Local test data</description>
+    <item>
+      <title>NVDA reports earnings</title>
+      <atom:link rel="self" href="https://example.com/metadata"/>
+      <link>https://example.com/report?utm_source=feed</link>
+      <guid isPermaLink="false">report-1</guid>
+      <pubDate>Fri, 02 Jan 2026 15:00:00 GMT</pubDate>
+      <description><![CDATA[Revenue & outlook]]></description>
+    </item>
+    <item>
+      <title>Other news</title>
+      <link>https://example.com/other</link>
+      <description>Markets &amp; policy</description>
+    </item>
+    <item>
+      <title>Sponsored earnings preview</title>
+      <link>https://example.com/preview</link>
+    </item>
+  </channel>
+</rss>

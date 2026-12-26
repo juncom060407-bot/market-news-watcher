@@ -1,0 +1,6 @@
+/target/
+/state/
+seen.json
+*.state.json
+/config.toml
+.env
