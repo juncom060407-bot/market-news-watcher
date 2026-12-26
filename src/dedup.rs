@@ -53,6 +53,20 @@ impl Keys {
         if let Some(hash) = title_fingerprint(&item.title) {
             keys.push(format!("title:{hash}"));
         }
+        // Only fall back to feed-supplied id (or summary) when neither URL nor
+        // normalized title yielded a key, avoiding false positives from reused GUIDs.
+        if keys.is_empty() {
+            if let Some(id) = item.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                keys.push(format!("id:{:x}", Sha256::digest(id.as_bytes())));
+            } else if let Some(summary) = item
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                keys.push(format!("summary:{:x}", Sha256::digest(summary.as_bytes())));
+            }
+        }
         Self(keys)
     }
 
@@ -114,6 +128,21 @@ mod tests {
         assert!(keys("news", "other").seen(&state));
         assert!(keys("Updated", "report/?utm_source=sample").seen(&state));
         assert!(!keys("Updated", "other").seen(&state));
+    }
+
+    #[test]
+    fn falls_back_to_id_when_url_and_title_keys_are_absent() {
+        let mut state = State::default();
+        let item = Item {
+            title: "...".into(),
+            link: None,
+            id: Some("urn:feed:item-42".into()),
+            ..Default::default()
+        };
+        let keys = Keys::for_item(&item, &[]);
+        assert!(!keys.seen(&state));
+        keys.record(&mut state, 100);
+        assert!(Keys::for_item(&item, &[]).seen(&state));
     }
 
     #[test]

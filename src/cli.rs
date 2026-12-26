@@ -22,4 +22,7 @@ pub struct Cli {
     /// Override the configured state file
     #[arg(long)]
     pub state_file: Option<PathBuf>,
+    /// Exit non-zero if any feed fails to fetch (by default, partial failures warn and only total failure exits non-zero)
+    #[arg(long)]
+    pub strict: bool,
 }

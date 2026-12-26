@@ -263,7 +263,14 @@ async fn signed_delivery_retries_and_conditional_restart() {
     for request in &requests[1..4] {
         assert!(request.line.starts_with("POST /hook "));
         assert_eq!(request.headers["content-type"], "application/json");
+        let ts = request
+            .headers
+            .get("x-watcher-timestamp")
+            .expect("missing x-watcher-timestamp");
+        assert!(ts.parse::<u64>().is_ok(), "invalid timestamp {ts}");
         let mut mac = Hmac::<Sha256>::new_from_slice(TEST_INPUT.as_bytes()).unwrap();
+        mac.update(ts.as_bytes());
+        mac.update(b".");
         mac.update(&request.body);
         let expected = format!("sha256={:x}", mac.finalize().into_bytes());
         assert_eq!(request.headers["x-signature-256"], expected);
@@ -397,4 +404,245 @@ async fn periodic_dry_run_reuses_in_memory_validators() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 1);
     assert!(!dir.path().join("state").exists());
+}
+
+#[tokio::test]
+async fn chunked_feed_exceeding_8_mib_is_rejected_without_oom() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/xml\r\n\r\n",
+                )
+                .await;
+            // Stream 9 MiB in 256 KiB chunks (no Content-Length header).
+            let chunk_size = 256 * 1024;
+            let header = format!("{chunk_size:x}\r\n");
+            let payload = vec![b'a'; chunk_size];
+            for _ in 0..36 {
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(&payload).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        }
+    });
+
+    fs::write(
+        root.join("test.toml"),
+        format!(
+            r#"
+        emit_unmatched = true
+        [[feeds]]
+        name = "huge"
+        url = "http://{addr}/feed.xml"
+    "#
+        ),
+    )
+    .unwrap();
+
+    let out = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || cli(&root).arg("--once").output().unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("exceeds 8 MiB"), "stderr={stderr}");
+}
+
+#[tokio::test]
+async fn partial_feed_failure_warns_by_default_and_fails_with_strict() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("good.xml"), RSS).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        }
+    });
+
+    fs::write(
+        root.join("test.toml"),
+        format!(
+            r#"
+        emit_unmatched = true
+        [[feeds]]
+        name = "good"
+        url = "good.xml"
+        [[feeds]]
+        name = "broken"
+        url = "http://{addr}/fail.xml"
+    "#
+        ),
+    )
+    .unwrap();
+
+    // Default mode: partial failure exits 0 with structured stderr warning.
+    let out = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || cli(&root).args(["--once", "--dry-run"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("partial_feed_failure"));
+
+    // --strict mode: partial failure exits non-zero.
+    let strict_out = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || {
+            cli(&root)
+                .args(["--once", "--dry-run", "--strict"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!strict_out.status.success());
+
+    // All feeds failing: exits non-zero even without --strict.
+    fs::write(
+        root.join("test.toml"),
+        format!(
+            r#"
+        emit_unmatched = true
+        [[feeds]]
+        name = "broken"
+        url = "http://{addr}/fail.xml"
+    "#
+        ),
+    )
+    .unwrap();
+    let all_fail = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || cli(&root).args(["--once", "--dry-run"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(!all_fail.status.success());
+    assert!(String::from_utf8_lossy(&all_fail.stderr).contains("all 1 feeds failed"));
+}
+
+#[tokio::test]
+async fn webhook_429_respects_retry_after_and_permanent_failure_preserves_etag() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Serve RSS with ETag "e1", and fail all webhook attempts with 429 + Retry-After: 0.
+    let hook_attempts = Arc::new(Mutex::new(0usize));
+    let attempts_clone = hook_attempts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body).await;
+            }
+            if req_line.starts_with("GET /feed.xml ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"e1\"\r\nContent-Length: {}\r\n\r\n{}",
+                    RSS.len(),
+                    RSS
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req_line.starts_with("POST /hook ") {
+                *attempts_clone.lock().unwrap() += 1;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    fs::write(
+        root.join("test.toml"),
+        format!(
+            r#"
+        max_attempts = 2
+        webhook_url = "http://{addr}/hook"
+        [[feeds]]
+        name = "wire"
+        url = "http://{addr}/feed.xml"
+        [[rules]]
+        name = "nvda"
+        tickers = ["NVDA"]
+    "#
+        ),
+    )
+    .unwrap();
+
+    let out = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || cli(&root).arg("--once").output().unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(!out.status.success());
+    assert_eq!(*hook_attempts.lock().unwrap(), 2);
+
+    // State must NOT store ETag "e1" or mark the failed item seen, so next poll retries.
+    let state = State::load(&root.join("state/seen.json")).unwrap();
+    assert!(state.validators.is_empty());
+    assert!(state.seen.is_empty());
 }

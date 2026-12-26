@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod config;
 pub mod dedup;
@@ -20,12 +22,18 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+struct PollReport {
+    delivered: bool,
+    total_feeds: usize,
+    failed_feeds: usize,
+}
+
 async fn poll(
     config: &Config,
     client: &Client,
     notifier: &Notifier,
     state: &mut State,
-) -> Result<bool> {
+) -> Result<PollReport> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     state.prune(now, config.ttl_secs);
     let limit = Arc::new(Semaphore::new(config.max_concurrency));
@@ -42,6 +50,8 @@ async fn poll(
     }
 
     // Await in configuration order so the fastest server never decides a tie.
+    let total_feeds = pending.len();
+    let mut failed_feeds = 0usize;
     let mut delivered = true;
     for (source, key, handle) in pending {
         let (items, validators) = match handle.await.context("feed task failed")? {
@@ -49,6 +59,7 @@ async fn poll(
             Ok(Response::Updated(items, validators)) => (items, validators),
             Err(error) => {
                 eprintln!("feed {source:?}: {error:#}");
+                failed_feeds += 1;
                 continue;
             }
         };
@@ -84,7 +95,31 @@ async fn poll(
             state.validators.remove(&key);
         }
     }
-    Ok(delivered)
+    Ok(PollReport {
+        delivered,
+        total_feeds,
+        failed_feeds,
+    })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
@@ -100,16 +135,38 @@ pub async fn run(cli: Cli) -> Result<()> {
         .build()?;
     let notifier = Notifier::new(&config, cli.dry_run)?;
     loop {
-        let delivered = poll(&config, &client, &notifier, &mut state).await?;
+        let report = poll(&config, &client, &notifier, &mut state).await?;
         if !cli.dry_run {
             state
                 .save(&config.state_file)
                 .context("cannot save state")?;
         }
+        if report.failed_feeds > 0 && report.failed_feeds < report.total_feeds {
+            eprintln!(
+                "warning: partial_feed_failure failed_feeds={} total_feeds={}",
+                report.failed_feeds, report.total_feeds
+            );
+        }
         let Some(interval) = cli.interval_secs else {
-            ensure!(delivered, "some alerts could not be delivered");
+            ensure!(
+                !(report.total_feeds > 0 && report.failed_feeds == report.total_feeds),
+                "all {} feeds failed to fetch",
+                report.total_feeds
+            );
+            ensure!(
+                !cli.strict || report.failed_feeds == 0,
+                "{} of {} feeds failed (--strict)",
+                report.failed_feeds,
+                report.total_feeds
+            );
+            ensure!(report.delivered, "some alerts could not be delivered");
             return Ok(());
         };
-        tokio::time::sleep(Duration::from_secs(interval.get())).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval.get())) => {}
+            _ = shutdown_signal() => {
+                return Ok(());
+            }
+        }
     }
 }

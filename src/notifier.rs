@@ -1,14 +1,21 @@
 use crate::{config::Config, feed::Item, filter::RuleMatch};
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
-use reqwest::{header::CONTENT_TYPE, redirect::Policy, Client, StatusCode};
+use reqwest::{
+    header::{HeaderMap, CONTENT_TYPE, RETRY_AFTER},
+    redirect::Policy,
+    Client, StatusCode,
+};
 use serde::Serialize;
 use sha2::Sha256;
 use std::{
     env,
     io::{self, Write},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Upper bound on server-supplied integer `Retry-After` delays.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
 
 #[derive(Serialize)]
 pub struct Event<'a> {
@@ -16,6 +23,15 @@ pub struct Event<'a> {
     #[serde(flatten)]
     pub item: &'a Item,
     pub matches: Vec<RuleMatch<'a>>,
+}
+
+/// Parse an integer-seconds `Retry-After` header, capped at `MAX_RETRY_AFTER_SECS`.
+/// Non-integer values (e.g., HTTP-date) return `None` so the caller falls back to
+/// exponential backoff.
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
 }
 
 struct Webhook {
@@ -27,19 +43,28 @@ struct Webhook {
 
 impl Webhook {
     async fn send(&self, body: &[u8]) -> Result<()> {
-        let signature = self.signer.clone().map(|mut mac| {
-            mac.update(body);
-            format!("sha256={:x}", mac.finalize().into_bytes())
-        });
         for attempt in 1..=self.max_attempts {
             let mut request = self
                 .client
                 .post(&self.url)
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.to_vec());
-            if let Some(value) = &signature {
-                request = request.header("X-Signature-256", value);
+            if let Some(base_mac) = &self.signer {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .to_string();
+                let mut mac = base_mac.clone();
+                mac.update(ts.as_bytes());
+                mac.update(b".");
+                mac.update(body);
+                let signature = format!("sha256={:x}", mac.finalize().into_bytes());
+                request = request
+                    .header("X-Watcher-Timestamp", ts)
+                    .header("X-Signature-256", signature);
             }
+            let mut retry_delay = Duration::from_millis(100 << (attempt - 1));
             match request.send().await {
                 Ok(response) => {
                     let status = response.status();
@@ -51,13 +76,16 @@ impl Webhook {
                     {
                         bail!("webhook returned {status} on attempt {attempt}");
                     }
+                    if let Some(delay) = parse_retry_after(response.headers()) {
+                        retry_delay = delay;
+                    }
                 }
                 Err(error) if attempt == self.max_attempts || error.is_builder() => {
                     return Err(error.without_url()).context("webhook request failed");
                 }
                 Err(_) => {}
             }
-            tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
+            tokio::time::sleep(retry_delay).await;
         }
         bail!("no webhook attempts configured")
     }
@@ -98,5 +126,32 @@ impl Notifier {
         }
         writeln!(io::stdout().lock(), "{body}")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    #[test]
+    fn parses_and_caps_integer_retry_after() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(5)));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3600"));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
+        );
+
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
     }
 }

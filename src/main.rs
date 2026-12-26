@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use clap::Parser;
 use market_news_watcher::{cli::Cli, run};
 
